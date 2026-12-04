@@ -4437,7 +4437,7 @@ contains
       integer(IRL_SignedIndex_t) :: i,j,k,fit_rank
       integer :: ind,ii,jj,kk,icenter,aligned_count
       integer, parameter :: min_aligned_neighbors=6
-      real(IRL_double), parameter :: datum_limit=2.0_WP, volume_tolerance=1.0e-14_WP
+      real(IRL_double), parameter :: datum_limit=2.0_WP, volume_tolerance=5.0e-14_WP
       type(JibbenNeigh_type) :: jibben_neighborhood
       type(PUNeigh_RectCub_type) :: pu_neighborhood
       type(RectCub_type) :: cell
@@ -4810,7 +4810,7 @@ contains
       integer(IRL_SignedIndex_t) :: i,j,k
       integer :: ind,ii,jj,kk,icenter,aligned_count
       integer, parameter :: min_aligned_neighbors=6
-      real(IRL_double), parameter :: datum_limit=2.0_WP, volume_tolerance=1.0e-14_WP
+      real(IRL_double), parameter :: datum_limit=2.0_WP, volume_tolerance=5.0e-14_WP
       type(JibbenNeigh_type) :: jibben_neighborhood
       type(PUNeigh_RectCub_type) :: pu_neighborhood
       type(RectCub_type) :: cell
