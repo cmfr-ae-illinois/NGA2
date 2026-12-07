@@ -68,6 +68,7 @@ module amrist_class
         procedure, private :: add_integral_surface_tension_pressure
         procedure, private :: add_csf_shift_integral_surface_tension_jump 
         procedure, private :: add_paraboloid_surface_tension
+        procedure, private :: add_paraboloid_surface_tension_pressure
         ! Integral Surface Tension Methods
         procedure, private :: update_surface_tension_stresses !Done 
         procedure, private :: update_surface_tension_forces ! Done
@@ -79,7 +80,11 @@ module amrist_class
         ! Face Paraboloid Formulation 
         procedure, private :: update_surface_tension_stresses_paraboloid
         procedure, private :: update_surface_tension_forces_paraboloid 
-        ! procedure, private :: apply_pressure_fluxes
+        ! Pressure Cell Formulation 
+        procedure, private :: update_surface_tension_stresses_pressure_paraboloid 
+        procedure, private :: update_surface_tension_forces_pressure_paraboloid 
+        procedure, private :: apply_surface_tension_paraboloid 
+
         ! Ellipsoid Exact Values
         procedure, private :: update_surface_tension_stresses_ellipsoid
         procedure, private :: update_surface_tension_forces_ellipsoid
@@ -1835,6 +1840,298 @@ contains
         ! print *, "END update_surface_tension_forces"       
     end subroutine update_surface_tension_forces_paraboloid
 
+    ! ============================================================================
+    ! Paraboloid methods in pressure cell
+    ! ============================================================================
+    subroutine update_surface_tension_stresses_pressure_paraboloid(this)
+        use irl_fortran_interface
+        use f_PUNeigh_RectCub_class
+        class(amrist), intent(inout) :: this
+        type(PUST_RectCub_type) :: solver
+        real(WP) :: dx,dy,dz
+        real(WP) :: adjacentVF
+        integer :: lvl,i,j,k,count
+        integer :: i_in,j_in, k_in 
+        integer :: shift_first_index,shift_second_index
+        real(WP), dimension(1:3) :: dvec,shift,face_normal
+        real(WP), dimension(1:3) :: pressure_cell_center,velocity_cell_center,face_center 
+        real(WP), dimension(1:3) :: force,force2
+        real(WP), dimension(1:3) :: P0,P1,P2,P3 
+        type(PUNeigh_RectCub_type) :: neighborhood,neighborhood_trimmed
+        type(amrex_box) :: bx
+        type(amrex_mfiter) :: mfi
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pSigma_x,pSigma_y,pSigma_z
+        integer, dimension(1:3) :: shift_index_normal
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pPLIC
+        type(pic_container), dimension(:,:,:,:), contiguous, pointer :: pPIC
+        type(pic_container) :: interface_component,adjacent_interface_component
+        type(SeparatorVariant_type) :: interface_component_variant,adjacent_interface_component_variant
+
+        ! print *, "START update_surface_tension_stresses"
+        lvl = this%fsvf%amr%maxlvl 
+        dx = this%fsvf%amr%dx(lvl)
+        dy = this%fsvf%amr%dy(lvl)
+        dz = this%fsvf%amr%dz(lvl)
+        dvec = (/dx,dy,dz/)
+        ! Create Neighborhood and Solver
+        call new(neighborhood) 
+        call new(neighborhood_trimmed) 
+        call new(solver)
+
+        ! Iterate Over Domain at Finest lvl 
+        call this%fsvf%amr%mfiter_build(lvl,mfi)
+        do while (mfi%next())
+            ! print *,"GETTING POINTERS"
+            pSigma_x => this%ST_x_stresses%mf(lvl)%dataptr(mfi)
+            pSigma_y => this%ST_y_stresses%mf(lvl)%dataptr(mfi)
+            pSigma_z => this%ST_z_stresses%mf(lvl)%dataptr(mfi)
+
+            pVF => this%fsvf%VF%mf(lvl)%dataptr(mfi)
+            pPIC => this%fsvf%PIC%dataptr(mfi)
+            pPLIC=>this%fsvf%PLIC%dataptr(mfi)
+
+            bx = mfi%tilebox()
+            do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
+
+                ! Here we make the Neighborhood 
+                ! print *,"Neighborhood1"
+                call emptyNeighborhood(neighborhood)
+                do i_in = -3,3; do j_in = -3,3; do k_in = -3,3 
+                    call this%add_interface_to_PU_neighborhood(neighborhood,i+i_in, j+j_in, k+k_in,mfi)
+                end do; end do; end do;
+                ! print *,"DONE NEIGHBORHOOD"
+                call setNeighborhood(solver,neighborhood)
+                call setKernelSize(solver, this%PU_spread*dx) 
+
+                ! Remake Neighborhood with normal weights
+                ! call emptyNeighborhood(neighborhood)
+                ! do i_in = -3,3; do j_in = -3,3; do k_in = -3,3 
+                !     call this%add_interface_to_PU_neighborhood(neighborhood,i+i_in, j+j_in, k+k_in,mfi,solver)
+                ! end do; end do; end do;
+                ! call setNeighborhood(solver,neighborhood)
+                ! call setKernelSize(solver, this%PU_spread*dx) 
+
+                ! Get Stresses 
+                pressure_cell_center = (/this%fsvf%amr%xlo+real(i  ,WP)*dx,this%fsvf%amr%ylo+real(j  ,WP)*dy,this%fsvf%amr%zlo+real(k  ,WP)*dz/)
+                pressure_cell_center = pressure_cell_center + dvec/2
+                do j_in = 1,3  ! J Corresponds to the normal of the face - 1=X,2=Y,3=Z
+                    force = (/0.0_WP,0.0_WP,0.0_WP/)
+                    ! Shift from velocity cell center ot the face center we are looking at:
+                    shift = (/0.0_WP,0.0_WP,0.0_WP/) 
+                    shift_index_normal = (/0,0,0/)
+                    shift_index_normal(j_in) = 1
+                    face_normal = (/0.0_WP,0.0_WP,0.0_WP/)
+                    face_normal(j_in) = 1.0_WP
+                    shift(j_in) = dvec(j_in)/2
+                    face_center = pressure_cell_center + shift
+                    ! Now that we have the face center and normal direction (all positive normals)
+                    ! we can use the pattern below to get a CCW orientation:
+                    ! -- =>  +- => ++ => -+
+                    ! The directions we apply this two are the directions perpendicular to our normal, in CCW order. This is to say if our directional order is:
+                    ! (x,y,z) then we use  (y,z) for x normal, (z,x) for y normal, and (x,y) for z normal
+                    ! This is where we define those directions, in indices
+                    shift_first_index = mod(j_in,3)+1
+                    shift_second_index = mod(j_in+1,3)+1
+                    ! Apply to get first corner
+                    shift = dvec/2     
+                    shift(j_in) = 0.0_WP
+                    shift(shift_first_index) = -shift(shift_first_index)
+                    shift(shift_second_index) = -shift(shift_second_index)
+                    P0 = face_center + shift
+
+                    ! Apply to get first corner
+                    shift = dvec/2     
+                    shift(j_in) = 0.0_WP
+                    shift(shift_first_index) = shift(shift_first_index)
+                    shift(shift_second_index) = -shift(shift_second_index)
+                    P1 = face_center + shift
+
+                    ! Apply to get first corner
+                    shift = dvec/2     
+                    shift(j_in) = 0.0_WP
+                    shift(shift_first_index) = shift(shift_first_index)
+                    shift(shift_second_index) = shift(shift_second_index)
+                    P2 = face_center + shift
+
+                    ! Apply to get first corner
+                    shift = dvec/2     
+                    shift(j_in) = 0.0_WP
+                    shift(shift_first_index) = -shift(shift_first_index)
+                    shift(shift_second_index) = shift(shift_second_index)
+                    P3 = face_center + shift
+                    
+                    ! This computes it in the originalk face, using the original method
+                    SELECT CASE (this%LevelsetOption)
+                        case (2)
+                            ! In the paraboloid representation of the interface, we need to do the current cell and the adjacent cell passing in. 
+                            ! First do current cell, as always
+                            adjacentVF = pVF(i,j,k,1)
+                            force = (/0.0_WP,0.0_WP,0.0_WP/)
+                            count = 0.0_WP
+                            if(adjacentVF .gt. 1e-9 .and. adjacentVF .lt. 1.0_WP - 1e-9) then 
+                                interface_component = pPIC(i,j,k,1)
+                                call new(interface_component_variant,interface_component)
+                                call solveFaceParaboloid(solver,this%fsvf%sigma,P0,P1,P2,P3,interface_component_variant,this%PressureOption,this%MarangoniOption,force)
+                                ! Make sure that force is in the same direction as face normal
+                                if(sum(force*face_normal) .lt. -1e-12) then
+                                    force = -force
+                                endif
+                                count = count + 1.0_WP
+                            endif
+
+                            ! If adjacent cell in the face normal direction is nonempty, do it there too
+                            adjacentVF = pVF(i+shift_index_normal(1),j+shift_index_normal(2),k+shift_index_normal(3),1)
+                            force2 = (/0.0_WP,0.0_WP,0.0_WP/)
+                            if(adjacentVF .gt. 1e-9 .and. adjacentVF .lt. 1.0_WP - 1e-9) then 
+                                adjacent_interface_component = pPIC(i+shift_index_normal(1),j+shift_index_normal(2),k+shift_index_normal(3),1)
+                                call new(adjacent_interface_component_variant,adjacent_interface_component)
+                                call solveFaceParaboloid(solver,this%fsvf%sigma,P0,P1,P2,P3,adjacent_interface_component_variant,this%PressureOption,this%MarangoniOption,force2)
+                                ! Make sure that force is in the same direction as face normal
+                                if(sum(force2*face_normal) .lt. -1e-12) then
+                                    force2 = -force2
+                                endif
+                                ! Now average two forces for the face
+                                count = count + 1.0_WP
+                            endif
+                            if(count .gt. 1e-12) then 
+                                force = (force+force2)/count
+                            else 
+                                force = (/0.0_WP,0.0_WP,0.0_WP/)
+                            endif
+                            
+                        CASE DEFAULT
+                            call solveFace(solver,this%fsvf%sigma,P0,P1,P2,P3,this%PU_spread*dx,this%PressureOption,this%MarangoniOption,force)
+                    END SELECT
+                        
+                    ! if(sqrt(sum(force**2)).gt. 1) then 
+                    !     print *, "FORCE = ", force 
+                    ! endif
+                    ! Now that we have the force, store it properly 
+                    pSigma_x(i,j,k,j_in) = force(1)
+                    pSigma_y(i,j,k,j_in) = force(2)
+                    pSigma_z(i,j,k,j_in) = force(3)
+                enddo
+                ! print *, "OUT STRESS LOOP"
+            end do; end do; end do
+            ! print *,"OUT BOX LOOP"
+        enddo 
+        call this%ST_x_stresses%sync_lvl(lvl)
+        call this%ST_y_stresses%sync_lvl(lvl)
+        call this%ST_z_stresses%sync_lvl(lvl)
+        ! print *, "OUT MFI LOOP"
+    end subroutine update_surface_tension_stresses_pressure_paraboloid
+
+    subroutine update_surface_tension_forces_pressure_paraboloid(this,STFx,STFy,STFz)
+        use amrex_amr_module, only: amrex_multifab
+        implicit none 
+        class(amrist), intent(inout) :: this
+        type(amrex_multifab),dimension(:), allocatable, intent(inout) :: STFx,STFy,STFz
+        type(amrex_box) :: bx
+        type(amrex_mfiter) :: mfi
+        integer :: lvl,i,j,k
+        real(WP) :: dxi,dyi,dzi,x,y,z,dx,dy,dz
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pSigma_x,pSigma_y,pSigma_z
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pSTFx,pSTFy,pSTFz
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pSTFx_viz,pSTFy_viz,pSTFz_viz
+
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pSTFx_viz_CSF,pSTFy_viz_CSF,pSTFz_viz_CSF
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pSubVF,pCurv,pSD
+        real(WP) :: VF_f,mysurf,mycurv
+        ! print *, "START update_surface_tension_forces"
+        ! print *, "Before Stress Update"
+        call this%update_surface_tension_stresses_pressure_paraboloid()
+        ! print *, "After Stress Update"
+        ! Here we are going to compute the CSF Force for comparision
+        lvl = this%fsvf%amr%maxlvl 
+        dxi=1.0_WP/this%fsvf%amr%dx(lvl); dyi=1.0_WP/this%fsvf%amr%dy(lvl); dzi=1.0_WP/this%fsvf%amr%dz(lvl)
+        dx = this%fsvf%amr%dx(lvl)
+        dy = this%fsvf%amr%dy(lvl)
+        dz = this%fsvf%amr%dz(lvl)
+        ! print *, "DXI = ", dxi,dyi,dzi
+        call this%fsvf%amr%mfiter_build(lvl,mfi)
+        do while (mfi%next())
+            pSTFx =>STFx(lvl)%dataptr(mfi)
+            pSTFy =>STFy(lvl)%dataptr(mfi)
+            pSTFz =>STFz(lvl)%dataptr(mfi)
+
+            pSigma_x => this%ST_x_stresses%mf(lvl)%dataptr(mfi)
+            pSigma_y => this%ST_y_stresses%mf(lvl)%dataptr(mfi)
+            pSigma_z => this%ST_z_stresses%mf(lvl)%dataptr(mfi)
+            
+            pSTFx_viz =>this%ST_x_force%mf(lvl)%dataptr(mfi)
+            pSTFy_viz =>this%ST_y_force%mf(lvl)%dataptr(mfi)
+            pSTFz_viz =>this%ST_z_force%mf(lvl)%dataptr(mfi)
+
+            pSTFx_viz_CSF =>this%CSF_x_force%mf(lvl)%dataptr(mfi)
+            pSTFy_viz_CSF =>this%CSF_y_force%mf(lvl)%dataptr(mfi)
+            pSTFz_viz_CSF =>this%CSF_z_force%mf(lvl)%dataptr(mfi)
+
+            pVF   =>this%fsvf%VF%mf(lvl)%dataptr(mfi)
+            pSubVF=>this%fsvf%subVF%dataptr(mfi)
+            pCurv =>this%fsvf%curv%dataptr(mfi)
+            pSD   =>this%fsvf%SD%dataptr(mfi)
+            ! Stresses are evaluated at cell faces, but they are stored at the cell center.
+            ! It is still the normal positive faces that we compute from, so the forces are computed the same way
+            bx=mfi%tilebox() 
+            do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
+                ! X Forces
+                pSTFx(i,j,k,1)= (pSigma_x(i,j,k,1)-pSigma_x(i-1,j,k,1)) * dxi*dyi*dzi+ &
+                                (pSigma_x(i,j,k,2)-pSigma_x(i,j-1,k,2)) * dxi*dyi*dzi
+                if(.not. this%TwoD) then 
+                    pSTFx(i,j,k,1) = pSTFx(i,j,k,1) + &
+                                (pSigma_x(i,j,k,3)-pSigma_x(i,j,k-1,3)) * dxi*dyi*dzi
+                endif
+                VF_f=pVF(i,j,k,1)
+                pSTFx(i,j,k,1) = pSTFx(i,j,k,1)/(this%fsvf%rhoL*VF_f+this%fsvf%rhoG*(1.0_WP-VF_f))
+                pSTFx_viz(i,j,k,1) = pSTFx(i,j,k,1)
+
+                ! CSF
+                mycurv=0.0_WP
+                mysurf=sum(pSD(i-1:i,j,k,1)); if (mysurf.gt.0.0_WP) mycurv=sum(pSD(i-1:i,j,k,1)*pCurv(i-1:i,j,k,1))/mysurf
+                pSTFx_viz_CSF(i,j,k,1)=this%fsvf%sigma*mycurv*(pVF(i,j,k,1)-pVF(i-1,j,k,1))*dxi/(this%fsvf%rhoL*VF_f+this%fsvf%rhoG*(1.0_WP-VF_f))
+
+                ! Y Forces
+                pSTFy(i,j,k,1)= (pSigma_y(i,j,k,1)-pSigma_y(i-1,j,k,1)) * dxi*dyi*dzi + &
+                                (pSigma_y(i,j,k,2)-pSigma_y(i,j-1,k,2)) * dxi*dyi*dzi
+                if(.not. this%TwoD) then 
+                    pSTFy(i,j,k,1) = pSTFy(i,j,k,1) + &
+                                (pSigma_y(i,j,k,3)-pSigma_y(i,j,k-1,3)) * dxi*dyi*dzi
+                endif
+                VF_f=pVF(i,j,k,1)
+                pSTFy(i,j,k,1) = pSTFy(i,j,k,1)/(this%fsvf%rhoL*VF_f+this%fsvf%rhoG*(1.0_WP-VF_f))
+                pSTFy_viz(i,j,k,1) = pSTFy(i,j,k,1)
+
+                ! CSF
+                mycurv=0.0_WP
+                mysurf=sum(pSD(i,j-1:j,k,1)); if (mysurf.gt.0.0_WP) mycurv=sum(pSD(i,j-1:j,k,1)*pCurv(i,j-1:j,k,1))/mysurf
+                pSTFy_viz_CSF(i,j,k,1)=this%fsvf%sigma*mycurv*(pVF(i,j,k,1)-pVF(i,j-1,k,1))*dyi/(this%fsvf%rhoL*VF_f+this%fsvf%rhoG*(1.0_WP-VF_f))
+
+                ! Z Forces
+                pSTFz(i,j,k,1)= 0.0_WP
+                if(.not. this%TwoD) then 
+                    pSTFz(i,j,k,1)= (pSigma_z(i,j,k,1)-pSigma_z(i-1,j,k,1)) * dxi*dyi*dzi + &
+                                    (pSigma_z(i,j,k,2)-pSigma_z(i,j-1,k,2)) * dxi*dyi*dzi + &
+                                    (pSigma_z(i,j,k,3)-pSigma_z(i,j,k-1,3)) * dxi*dyi*dzi
+                endif
+
+                VF_f=pVF(i,j,k,1)
+                pSTFz(i,j,k,1) = pSTFz(i,j,k,1)/(this%fsvf%rhoL*VF_f+this%fsvf%rhoG*(1.0_WP-VF_f))
+                pSTFz_viz(i,j,k,1) = pSTFz(i,j,k,1)
+
+                mycurv=0.0_WP
+                mysurf=sum(pSD(i,j,k-1:k,1)); if (mysurf.gt.0.0_WP) mycurv=sum(pSD(i,j,k-1:k,1)*pCurv(i,j,k-1:k,1))/mysurf
+                pSTFz_viz_CSF(i,j,k,1)=this%fsvf%sigma*mycurv*(pVF(i,j,k,1)-pVF(i,j,k-1,1))*dzi/(this%fsvf%rhoL*VF_f+this%fsvf%rhoG*(1.0_WP-VF_f))
+            end do; end do; end do
+        enddo 
+
+        ! Fill same-level ghost cells, including periodic boundaries
+        call STFx(lvl)%fill_boundary(this%fsvf%amr%geom(lvl))
+        call STFy(lvl)%fill_boundary(this%fsvf%amr%geom(lvl))
+        call STFz(lvl)%fill_boundary(this%fsvf%amr%geom(lvl))
+
+        call this%fsvf%amr%mfiter_destroy(mfi)  
+        ! print *, "END update_surface_tension_forces"       
+    end subroutine update_surface_tension_forces_pressure_paraboloid
     ! ============================================================================
     ! ELLIPSOID METHODS
     ! ============================================================================
