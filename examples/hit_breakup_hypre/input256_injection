@@ -1,0 +1,33 @@
+# Parallelization
+Partition : 8 8 8
+
+# Mesh definition
+Lx : 6.283185307179586
+nx : 256
+
+Reynolds number : 137
+
+# Droplet properties
+Droplet diameter :        6.187335
+Weber number :            485.65
+Viscosity ratio :         1
+
+# Turbulence file
+Keep forcing :            .true.            ! does forcing continue after injection
+Turbulence file :         turb.file          ! file from which to restart
+Droplet injection time :  0                 ! is multiplied by eddy turnover-time
+
+# Pressure solver
+Pressure tolerance : 1e-6
+Pressure iteration : 100
+
+# Time integration
+Max timestep size : 1.5e-3
+# Max cfl number :    0.6
+Max time :          125
+
+# Ensight output
+Ensight output period : 5 #0.5
+
+# Drop analysis
+Drop analysis period :  5 #5e-2
