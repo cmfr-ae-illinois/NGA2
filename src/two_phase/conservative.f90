@@ -2619,7 +2619,7 @@ subroutine updateSurfaceTensionStresses3DFaceParaboloids(this)
                     CASE(1)
                         ! print *,"PRE NORMAL"
                         if(this%NormalOption .eq. 2) then 
-                            call HF3D_LVIRA_Normal(VF_Stencil,i_in,j_in,i_in*j_in,normal)
+                            call HF3D_LVIRA_Normal(VF_Stencil,size_stencil(1),size_stencil(2),size_stencil(3),normal)
                         endif
                         ! print *,"POST NORMAL",normal
                         ! Localize Jibben neighborhood

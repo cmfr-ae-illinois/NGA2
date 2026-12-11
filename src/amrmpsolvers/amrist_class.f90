@@ -30,9 +30,9 @@ module amrist_class
         ! Options
         real(WP), dimension(3) :: MarangoniOption
         integer :: SurfaceTensionOption,CurvatureOption,SmoothingOption,LevelsetOption
-        integer :: NormalOption,MatchingOption
+        integer :: NormalOption,MatchingOption,ParaboloidOption
         logical :: TwoD
-        real(WP) :: PressureOption
+        real(WP) :: PressureOption 
         real(WP) :: PU_spread
 
         ! Stresses
@@ -41,6 +41,7 @@ module amrist_class
         type(amrdata) :: ST_x_stresses,ST_y_stresses,ST_z_stresses
         type(amrdata) :: ST_x_force,ST_y_force,ST_z_force
         type(amrdata) :: CSF_x_force,CSF_y_force,CSF_z_force
+        type(amrdata) :: interface_status
         ! Flag to skip registration with amrgrid in case of inheritance
         logical :: skip_registration=.false.
     contains 
@@ -143,7 +144,7 @@ contains
         call this%CSF_y_force%initialize(this%fsvf%amr,name='CSF_y_Force',ncomp=1,ng=this%fsvf%nover)
         call this%CSF_z_force%initialize(this%fsvf%amr,name='CSF_z_Force',ncomp=1,ng=this%fsvf%nover)
         ! print *, "ST_x initialized TEST TEST TEST"
-
+        call this%interface_status%initialize(this%fsvf%amr,name='interface_status',ncomp=1,ng=this%fsvf%nover)
         if(.not. this%skip_registration) then 
             select type(this) 
             type is(amrist)
@@ -199,6 +200,8 @@ contains
         call this%CSF_x_force%reset_level(lvl,ba,dm); call this%CSF_x_force%setval(val=0.0_WP,lvl=lvl)
         call this%CSF_y_force%reset_level(lvl,ba,dm); call this%CSF_y_force%setval(val=0.0_WP,lvl=lvl)
         call this%CSF_z_force%reset_level(lvl,ba,dm); call this%CSF_z_force%setval(val=0.0_WP,lvl=lvl)
+
+        call this%interface_status%reset_level(lvl,ba,dm); call this%interface_status%setval(val=0.0_WP,lvl=lvl)
     end subroutine on_init
 
     !> Dispatch on_coarse: calls type-bound method
@@ -234,6 +237,8 @@ contains
         call this%CSF_x_force%reset_level(lvl,ba,dm); call this%CSF_x_force%setval(val=0.0_WP,lvl=lvl)
         call this%CSF_y_force%reset_level(lvl,ba,dm); call this%CSF_y_force%setval(val=0.0_WP,lvl=lvl)
         call this%CSF_z_force%reset_level(lvl,ba,dm); call this%CSF_z_force%setval(val=0.0_WP,lvl=lvl)
+
+        call this%interface_status%reset_level(lvl,ba,dm); call this%interface_status%setval(val=0.0_WP,lvl=lvl)
     end subroutine on_coarse
     !> Dispatch on_remake: calls type-bound method
     subroutine amrist_on_remake(ctx,lvl,time,ba,dm)
@@ -268,6 +273,8 @@ contains
         call this%CSF_x_force%reset_level(lvl,ba,dm); call this%CSF_x_force%setval(val=0.0_WP,lvl=lvl)
         call this%CSF_y_force%reset_level(lvl,ba,dm); call this%CSF_y_force%setval(val=0.0_WP,lvl=lvl)
         call this%CSF_z_force%reset_level(lvl,ba,dm); call this%CSF_z_force%setval(val=0.0_WP,lvl=lvl)
+
+        call this%interface_status%reset_level(lvl,ba,dm); call this%interface_status%setval(val=0.0_WP,lvl=lvl)
     end subroutine on_remake
     !> Dispatch on_clear: calls type-bound method
     subroutine amrist_on_clear(ctx,lvl)
@@ -297,6 +304,8 @@ contains
         call this%CSF_y_force%clear_level(lvl)
         call this%CSF_z_force%clear_level(lvl)
 
+        call this%interface_status%clear_level(lvl)
+
     end subroutine on_clear
 
 
@@ -324,6 +333,8 @@ contains
                 call this%add_integral_surface_tension_pressure(scale)
             case(5) 
                 call this%add_paraboloid_surface_tension(scale)
+            case(6)
+                call this%add_paraboloid_surface_tension_pressure(scale)
             CASE DEFAULT
                 call this%fsvf%add_surface_tension(scale)
         END SELECT
@@ -624,6 +635,69 @@ contains
         deallocate(STFx,STFy,STFz)
         ! print *, "END add_integral_surface_tension"
     end subroutine add_integral_surface_tension_pressure
+
+    subroutine add_paraboloid_surface_tension_pressure(this,scale)
+        use amrex_amr_module, only: amrex_multifab
+        use amrex_interface, only: amrmfab_average_down_cell
+        implicit none
+        class(amrist), intent(inout) :: this
+        real(WP), intent(in) :: scale 
+
+        type(amrex_multifab),dimension(:), allocatable :: STFx,STFy,STFz
+        type(amrex_mfiter) :: mfi 
+        type(amrex_box) :: bx
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pSigma_x,pSigma_y,pSigma_z
+        real(WP) :: dxi,dyi,dzi,VF_f,mysurf,mycurv
+        integer :: lvl,i,j,k
+        
+        ! print *, "START add_integral_surface_tension"
+        ! Guard: no surface tension or clvl<maxlvl
+        if (this%fsvf%sigma.eq.0.0_WP.or.this%fsvf%amr%clvl().lt.this%fsvf%amr%maxlvl) return
+        ! Build temp face flux mfabs
+        allocate(STFx(0:this%fsvf%amr%clvl()),STFy(0:this%fsvf%amr%clvl()),STFz(0:this%fsvf%amr%clvl()))
+        do lvl=0,this%fsvf%amr%clvl()
+            call this%fsvf%amr%mfab_build(lvl,STFx(lvl),ncomp=1,nover=1); call STFx(lvl)%setval(0.0_WP)
+            call this%fsvf%amr%mfab_build(lvl,STFy(lvl),ncomp=1,nover=1); call STFy(lvl)%setval(0.0_WP)
+            call this%fsvf%amr%mfab_build(lvl,STFz(lvl),ncomp=1,nover=1); call STFz(lvl)%setval(0.0_WP)
+        end do
+
+        ! Here we make the forces
+        ! print *, "Before Force Update"
+        call this%update_surface_tension_forces_pressure_paraboloid(STFx,STFy,STFz)
+        ! print *, "After Force Update"
+        ! Apply Smoothing
+        ! print *, "Smoothing Option Inside: ",this%SmoothingOption
+        ! select case (this%SmoothingOption)
+        !     case (1)
+        !         ! No smoothing
+        !     case (2)
+        !         ! print *, "Laplacian Smoothing"
+        !         call this%apply_laplacian_smoothing(STFx,STFy,STFz)
+        !     case default
+        !         ! No smoothing
+        ! end select
+
+        ! Average down face fluxes from finest to coarser levels
+        ! print *,"Average Down"
+        do lvl=this%fsvf%amr%clvl()-1,0,-1
+            call amrmfab_average_down_cell(fmf=STFx(lvl+1),cmf=STFx(lvl),rr=[this%fsvf%amr%rrefx(lvl),this%fsvf%amr%rrefy(lvl),this%fsvf%amr%rrefz(lvl)],cgeom=this%fsvf%amr%geom(lvl))
+            call amrmfab_average_down_cell(fmf=STFy(lvl+1),cmf=STFy(lvl),rr=[this%fsvf%amr%rrefx(lvl),this%fsvf%amr%rrefy(lvl),this%fsvf%amr%rrefz(lvl)],cgeom=this%fsvf%amr%geom(lvl))
+            call amrmfab_average_down_cell(fmf=STFz(lvl+1),cmf=STFz(lvl),rr=[this%fsvf%amr%rrefx(lvl),this%fsvf%amr%rrefy(lvl),this%fsvf%amr%rrefz(lvl)],cgeom=this%fsvf%amr%geom(lvl))
+        end do
+        ! Apply fluxes
+        ! print *, "Apply_Surface_Tension"
+        call this%apply_surface_tension(scale,STFx,STFy,STFz)
+        ! Destroy temps
+        ! print *, "Destroy"
+        do lvl=0,this%fsvf%amr%clvl()
+            call this%fsvf%amr%mfab_destroy(STFx(lvl))
+            call this%fsvf%amr%mfab_destroy(STFy(lvl))
+            call this%fsvf%amr%mfab_destroy(STFz(lvl))
+        end do
+        ! print *, "Deallocate"
+        deallocate(STFx,STFy,STFz)
+        ! print *, "END add_integral_surface_tension"
+    end subroutine add_paraboloid_surface_tension_pressure
 
    !> Apply pre-built cell-centered fluxes to Q
    !> and reconstruct face velocities from the updated Q
@@ -1287,7 +1361,7 @@ contains
         real(WP), dimension(:,:,:,:), contiguous, pointer :: pSigma_x,pSigma_y,pSigma_z
         real(WP), dimension(:,:,:,:), contiguous, pointer :: pPLIC
         ! Jibben Stuff
-        real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pStatus
         integer :: ind, ii,jj,kk, icenter
         integer, dimension(1:3) :: lower,upper,size_stencil
         real(WP), dimension(1:3) :: datum, normal, quarter_size
@@ -1310,7 +1384,12 @@ contains
         real(WP), dimension(-3:3,-3:3,-3:3) :: VF_Stencil
         real(WP), dimension(1:3) :: stencil_center 
         integer :: Nx,Ny,Nz,status
-
+        if (this%fsvf%amr%amRoot .and. .false.) then
+            print *, "ENTERING update_surface_tension_stresses_paraboloid"
+            print *, "Surface Tension Option: ",this%SurfaceTensionOption
+            print *, "Paraboloid Option: ",this%ParaboloidOption
+            print *, "Normal Option: ",this%NormalOption
+        endif
         ! print *, "START update_surface_tension_stresses"
         lvl = this%fsvf%amr%maxlvl 
         dx = this%fsvf%amr%dx(lvl)
@@ -1321,12 +1400,13 @@ contains
         ! Create Neighborhood and Solver
         call new(neighborhood) 
         call new(solver)
-        
+        call setNeighborhood(solver,neighborhood)
         ! Create Jibben Neighborhoods
         call new(cell) 
         call new(polygon)
         call new(planar_sep)
         call new(jibben_neighborhood)
+        call new(interface_component_variant)
         call reserve(jibben_neighborhood,48)
         ! Iterate Over Domain at Finest lvl 
         call this%fsvf%amr%mfiter_build(lvl,mfi)
@@ -1335,6 +1415,7 @@ contains
             pSigma_x => this%ST_x_stresses%mf(lvl)%dataptr(mfi)
             pSigma_y => this%ST_y_stresses%mf(lvl)%dataptr(mfi)
             pSigma_z => this%ST_z_stresses%mf(lvl)%dataptr(mfi)
+            pStatus => this%interface_status%mf(lvl)%dataptr(mfi)
             ! Get pointer to PLIC data
             pVF=>this%fsvf%VF%mf(lvl)%dataptr(mfi)
             pPLIC=>this%fsvf%PLIC%dataptr(mfi)
@@ -1353,6 +1434,8 @@ contains
                 pSigma_x(i,j,k,1) = 0.0_WP
                 pSigma_y(i,j,k,2) = 0.0_WP
                 pSigma_z(i,j,k,3) = 0.0_WP
+
+                pStatus(i,j,k,1) = -1.0_WP 
                 ! Get Stresses 
                 pressure_cell_center = (/this%fsvf%amr%xlo+real(i  ,WP)*dx,this%fsvf%amr%ylo+real(j  ,WP)*dy,this%fsvf%amr%zlo+real(k  ,WP)*dz/)
                 pressure_cell_center = pressure_cell_center + dvec/2
@@ -1446,7 +1529,7 @@ contains
                                 if (ii.eq.i.and.jj.eq.j.and.kk.eq.k) then
                                     icenter=ind
                                     found_interface=.true.
-                                    call setCenterOfStencil(neighborhood,icenter)
+                                    call setCenterOfStencil(jibben_neighborhood,icenter)
                                 end if
                                 ! Increment counter
                                 ind=ind+1
@@ -1656,26 +1739,78 @@ contains
                         endif
                         ! Build Jibben Interface
                         force = (/0.0_WP,0.0_WP,0.0_WP/)
-                        if (found_interface) then 
+                        if (found_interface .and. vf_cell .gt. 1e-12 .and. vf_cell .lt. 1.0_WP - 1e-12) then 
                             ! HF Normal
-                            if(this%NormalOption.eq. 2) then 
-                                call HF3D_LVIRA_Normal(VF_Stencil,i_in,j_in,i_in*j_in,normal)
-                            endif
-                            ! Localize Jibben Neighborhood
-                            call setDelta(jibben_neighborhood,2.5_WP*(dx+dy+dz)/3.0_WP)
-                            call localize(jibben_neighborhood,datum,normal)
+                            SELECT CASE(this%ParaboloidOption)
+                            CASE(1)
+                                if(this%NormalOption.eq. 2) then 
+                                    call HF3D_LVIRA_Normal(VF_Stencil,size_stencil(1),size_stencil(2),size_stencil(3),normal)
+                                endif
+                                ! Localize Jibben Neighborhood
+                                call setDelta(jibben_neighborhood,2.5_WP*(dx+dy+dz)/3.0_WP)
+                                call localize(jibben_neighborhood,datum,normal)
 
-                            call reconstructJibben3D(jibben_neighborhood,interface_component_variant)
-                            ! Make cell
-                            call construct_2pt(cell, &
-                                face_center - 0.5_WP*dvec, &
-                                face_center + 0.5_WP*dvec)
-                            SELECT CASE(this%MatchingOption)
-                                CASE(2)
-                                    ! print *,"MATCHING"
-                                    call matchVolumeFraction(cell,vf_cell,interface_component) 
-                                CASE DEFAULT
-                                    ! print *,"NOT MATCHING"
+                                call reconstructJibben3D(jibben_neighborhood,interface_component_variant)
+                                ! Make cell
+                                call construct_2pt(cell, &
+                                    face_center - 0.5_WP*dvec, &
+                                    face_center + 0.5_WP*dvec)
+                                SELECT CASE(this%MatchingOption)
+                                    CASE(2)
+                                        ! print *,"MATCHING"
+                                        call matchVolumeFraction(cell,vf_cell,interface_component_variant) 
+                                    CASE DEFAULT
+                                        ! print *,"NOT MATCHING"
+                                END SELECT
+                            CASE(2)
+                                ! Height Function Paraboloid
+                                 lower = (/-3,-3,-3/)
+                                upper = (/3,3,3/)
+                                size_stencil = (/7,7,7/)
+                                if(i_in .ne. j_in) then 
+                                    ! In the momentum direction, we take one off the top
+                                    size_stencil(i_in) = size_stencil(i_in)-1
+                                    ! In the Normal direction, take one off the bottom 
+                                    size_stencil(j_in) = size_stencil(j_in)-1
+                                endif
+                                ! Get VF
+                                do kk=lower(3),upper(3)
+                                do jj=lower(2),upper(2)
+                                do ii=lower(1),upper(1)
+                                    VF_Stencil(ii,jj,kk) = pVF(i+ii,j+jj,k+kk,1)
+                                enddo
+                                enddo
+                                enddo
+                                ! Remake Paraboloid
+                                Nx = size_stencil(1)
+                                Ny = size_stencil(2)
+                                Nz = size_stencil(3)
+                                stencil_center = datum 
+                                status = -100
+                                call reconstructHF3D_Variant(VF_Stencil,stencil_center,dx,Nx,Ny,Nz,interface_component_variant,status)
+                                pStatus(i,j,k,1) = status 
+                                ! print *, "HF Status: ",i,j,k,i_in,j_in,status,pStatus(i,j,k,1) 
+                                if (status.ne.2 .and. status.ne.3) then
+                                    if(this%NormalOption.eq. 2) then 
+                                        call HF3D_LVIRA_Normal(VF_Stencil,size_stencil(1),size_stencil(2),size_stencil(3),normal)
+                                    endif
+                                    ! Localize Jibben Neighborhood
+                                    call setDelta(jibben_neighborhood,2.5_WP*(dx+dy+dz)/3.0_WP)
+                                    call localize(jibben_neighborhood,datum,normal)
+
+                                    call reconstructJibben3D(jibben_neighborhood,interface_component_variant)
+                                    ! Make cell
+                                    call construct_2pt(cell, &
+                                        face_center - 0.5_WP*dvec, &
+                                        face_center + 0.5_WP*dvec)
+                                    SELECT CASE(this%MatchingOption)
+                                        CASE(2)
+                                            ! print *,"MATCHING"
+                                            call matchVolumeFraction(cell,vf_cell,interface_component_variant) 
+                                        CASE DEFAULT
+                                            ! print *,"NOT MATCHING"
+                                    END SELECT
+                                endif
                             END SELECT
                             ! call new(interface_component_variant,interface_component)
                             call emptyNeighborhood(jibben_neighborhood)
@@ -1721,6 +1856,7 @@ contains
         call this%ST_x_stresses%sync_lvl(lvl)
         call this%ST_y_stresses%sync_lvl(lvl)
         call this%ST_z_stresses%sync_lvl(lvl)
+        call this%interface_status%sync_lvl(lvl)
         ! print *, "OUT MFI LOOP"
     end subroutine update_surface_tension_stresses_paraboloid 
 
@@ -1742,7 +1878,7 @@ contains
         real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pSubVF,pCurv,pSD
         real(WP) :: VF_f,mysurf,mycurv
         ! print *, "START update_surface_tension_forces"
-        call this%update_surface_tension_stresses()
+        call this%update_surface_tension_stresses_paraboloid()
         ! Here we are going to compute the CSF Force for comparision
         lvl = this%fsvf%amr%maxlvl 
         dxi=1.0_WP/this%fsvf%amr%dx(lvl); dyi=1.0_WP/this%fsvf%amr%dy(lvl); dzi=1.0_WP/this%fsvf%amr%dz(lvl)
@@ -1846,27 +1982,45 @@ contains
     subroutine update_surface_tension_stresses_pressure_paraboloid(this)
         use irl_fortran_interface
         use f_PUNeigh_RectCub_class
+        use amrpic_class, only: is_full,is_empty,cut_rectcub_pic,pic_container
         class(amrist), intent(inout) :: this
         type(PUST_RectCub_type) :: solver
         real(WP) :: dx,dy,dz
         real(WP) :: adjacentVF
         integer :: lvl,i,j,k,count
-        integer :: i_in,j_in, k_in 
+        integer :: j_in, k_in 
         integer :: shift_first_index,shift_second_index
         real(WP), dimension(1:3) :: dvec,shift,face_normal
         real(WP), dimension(1:3) :: pressure_cell_center,velocity_cell_center,face_center 
         real(WP), dimension(1:3) :: force,force2
         real(WP), dimension(1:3) :: P0,P1,P2,P3 
-        type(PUNeigh_RectCub_type) :: neighborhood,neighborhood_trimmed
         type(amrex_box) :: bx
         type(amrex_mfiter) :: mfi
         real(WP), dimension(:,:,:,:), contiguous, pointer :: pSigma_x,pSigma_y,pSigma_z
         integer, dimension(1:3) :: shift_index_normal
-        real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pPLIC
+        real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pPLIC,pStatus
         type(pic_container), dimension(:,:,:,:), contiguous, pointer :: pPIC
         type(pic_container) :: interface_component,adjacent_interface_component
         type(SeparatorVariant_type) :: interface_component_variant,adjacent_interface_component_variant
 
+        ! Jibben reconstruction variables
+        integer :: ind,ii,jj,kk,icenter
+        integer, dimension(1:3) :: lower,upper,size_stencil,index
+        real(WP), dimension(1:3) :: datum,normal,half_size
+        real(WP), dimension(3) :: lo,hi
+        real(WP) :: vf_sample,normal_mag,liquid_in_cell,cell_volume_total,vf_cell
+        real(WP) :: cell_volume,liquid_volume,weight
+        logical :: found_interface
+        integer :: Nx,Ny,Nz,status
+        real(WP), dimension(1:3) :: stencil_center 
+        ! IRL objects
+        type(JibbenNeigh_type) :: jibben_neighborhood
+        type(RectCub_type) :: cell
+        type(PlanarSep_type) :: planar_sep
+        type(Poly_type) :: polygon
+
+        ! HF Paraboloid variables
+        real(WP), dimension(-3:3,-3:3,-3:3) :: VF_Stencil
         ! print *, "START update_surface_tension_stresses"
         lvl = this%fsvf%amr%maxlvl 
         dx = this%fsvf%amr%dx(lvl)
@@ -1874,10 +2028,15 @@ contains
         dz = this%fsvf%amr%dz(lvl)
         dvec = (/dx,dy,dz/)
         ! Create Neighborhood and Solver
-        call new(neighborhood) 
-        call new(neighborhood_trimmed) 
         call new(solver)
 
+        ! Create Jibben Neighborhoods
+        call new(cell) 
+        call new(polygon)
+        call new(planar_sep)
+        call new(jibben_neighborhood)
+        call reserve(jibben_neighborhood,48)
+        call new(interface_component_variant)
         ! Iterate Over Domain at Finest lvl 
         call this%fsvf%amr%mfiter_build(lvl,mfi)
         do while (mfi%next())
@@ -1886,31 +2045,27 @@ contains
             pSigma_y => this%ST_y_stresses%mf(lvl)%dataptr(mfi)
             pSigma_z => this%ST_z_stresses%mf(lvl)%dataptr(mfi)
 
-            pVF => this%fsvf%VF%mf(lvl)%dataptr(mfi)
+            pVF =>  this%fsvf%VF%mf(lvl)%dataptr(mfi)
             pPIC => this%fsvf%PIC%dataptr(mfi)
-            pPLIC=>this%fsvf%PLIC%dataptr(mfi)
+            pPLIC=> this%fsvf%PLIC%dataptr(mfi)
+
+            pStatus => this%interface_status%mf(lvl)%dataptr(mfi)
 
             bx = mfi%tilebox()
             do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
+                pSigma_x(i,j,k,1) = 0.0_WP
+                pSigma_y(i,j,k,2) = 0.0_WP
+                pSigma_z(i,j,k,3) = 0.0_WP
 
-                ! Here we make the Neighborhood 
-                ! print *,"Neighborhood1"
-                call emptyNeighborhood(neighborhood)
-                do i_in = -3,3; do j_in = -3,3; do k_in = -3,3 
-                    call this%add_interface_to_PU_neighborhood(neighborhood,i+i_in, j+j_in, k+k_in,mfi)
-                end do; end do; end do;
-                ! print *,"DONE NEIGHBORHOOD"
-                call setNeighborhood(solver,neighborhood)
-                call setKernelSize(solver, this%PU_spread*dx) 
+                pSigma_x(i,j,k,1) = 0.0_WP
+                pSigma_y(i,j,k,2) = 0.0_WP
+                pSigma_z(i,j,k,3) = 0.0_WP
 
-                ! Remake Neighborhood with normal weights
-                ! call emptyNeighborhood(neighborhood)
-                ! do i_in = -3,3; do j_in = -3,3; do k_in = -3,3 
-                !     call this%add_interface_to_PU_neighborhood(neighborhood,i+i_in, j+j_in, k+k_in,mfi,solver)
-                ! end do; end do; end do;
-                ! call setNeighborhood(solver,neighborhood)
-                ! call setKernelSize(solver, this%PU_spread*dx) 
+                pSigma_x(i,j,k,1) = 0.0_WP
+                pSigma_y(i,j,k,2) = 0.0_WP
+                pSigma_z(i,j,k,3) = 0.0_WP
 
+                pStatus(i,j,k,1) = -1.0_WP 
                 ! Get Stresses 
                 pressure_cell_center = (/this%fsvf%amr%xlo+real(i  ,WP)*dx,this%fsvf%amr%ylo+real(j  ,WP)*dy,this%fsvf%amr%zlo+real(k  ,WP)*dz/)
                 pressure_cell_center = pressure_cell_center + dvec/2
@@ -1918,11 +2073,11 @@ contains
                     force = (/0.0_WP,0.0_WP,0.0_WP/)
                     ! Shift from velocity cell center ot the face center we are looking at:
                     shift = (/0.0_WP,0.0_WP,0.0_WP/) 
+                    shift(j_in) = dvec(j_in)/2
                     shift_index_normal = (/0,0,0/)
                     shift_index_normal(j_in) = 1
                     face_normal = (/0.0_WP,0.0_WP,0.0_WP/)
                     face_normal(j_in) = 1.0_WP
-                    shift(j_in) = dvec(j_in)/2
                     face_center = pressure_cell_center + shift
                     ! Now that we have the face center and normal direction (all positive normals)
                     ! we can use the pattern below to get a CCW orientation:
@@ -1959,50 +2114,243 @@ contains
                     shift(shift_first_index) = -shift(shift_first_index)
                     shift(shift_second_index) = shift(shift_second_index)
                     P3 = face_center + shift
-                    
-                    ! This computes it in the originalk face, using the original method
-                    SELECT CASE (this%LevelsetOption)
-                        case (2)
-                            ! In the paraboloid representation of the interface, we need to do the current cell and the adjacent cell passing in. 
-                            ! First do current cell, as always
-                            adjacentVF = pVF(i,j,k,1)
-                            force = (/0.0_WP,0.0_WP,0.0_WP/)
-                            count = 0.0_WP
-                            if(adjacentVF .gt. 1e-9 .and. adjacentVF .lt. 1.0_WP - 1e-9) then 
-                                interface_component = pPIC(i,j,k,1)
-                                call new(interface_component_variant,interface_component)
-                                call solveFaceParaboloid(solver,this%fsvf%sigma,P0,P1,P2,P3,interface_component_variant,this%PressureOption,this%MarangoniOption,force)
-                                ! Make sure that force is in the same direction as face normal
-                                if(sum(force*face_normal) .lt. -1e-12) then
-                                    force = -force
-                                endif
-                                count = count + 1.0_WP
-                            endif
+                    ! Jibben Stuff
+                    call setSize(jibben_neighborhood,0)
+                    ind = 0 
+                    found_interface = .false. 
+                    ! Add Polygons to neighbhorhood
+                    lower = (/i-1, j-1, k-1/)
+                    upper = (/i+1, j+1, k+1/)
+                    upper(j_in) = upper(j_in) + 1
+                    do kk=lower(3),upper(3); do jj = lower(2),upper(2); do ii = lower(1),upper(1)
+                        ! Skip cells with no interface
+                        if(is_full(pPLIC(ii,jj,kk,:)) .or. is_empty(pPLIC(ii,jj,kk,:))) cycle 
+                        ! add polygon to neighborhood
+                        call setNumberOfPlanes(planar_sep,1)
+                        call setPlane(planar_sep,0,pPLIC(ii,jj,kk,1:3),pPLIC(ii,jj,kk,4))
+                        lo=[this%fsvf%amr%xlo+real(ii  ,WP)*dx,this%fsvf%amr%ylo+real(jj  ,WP)*dy,this%fsvf%amr%zlo+real(kk  ,WP)*dz]
+                        hi=[this%fsvf%amr%xlo+real(ii+1,WP)*dx,this%fsvf%amr%ylo+real(jj+1,WP)*dy,this%fsvf%amr%zlo+real(kk+1,WP)*dz]
+                        call construct_2pt(cell,lo,hi)
+                        call getPoly(cell, planar_sep,0,polygon)
+                        if (getNumberOfVertices(polygon).ge.3) then
+                            vf_sample = pVF(ii,jj,kk,1)
+                            ! VF Weight
+                            weight = 1.0_WP 
+                            if(vf_sample .lt. 0.1_WP) then 
+                                weight = SIN(5.0_WP*Pi*vf_sample)**2
+                            endif 
+                            if(vf_sample .gt. 0.9_WP) then 
+                                weight = SIN(5.0_WP*Pi*(1.0_WP-vf_sample))**2
+                            endif 
+                            call addMember(jibben_neighborhood,polygon,weight)
+                            ! Trap and set stencil center
+                            if (ii.eq.i.and.jj.eq.j.and.kk.eq.k) then
+                                icenter=ind
+                                found_interface=.true.
+                                call setCenterOfStencil(jibben_neighborhood,icenter)
+                            end if
+                            ! Increment counter
+                            ind=ind+1
+                        end if
+                    enddo; enddo; enddo
+                    ! Get Datum and Normal
+                    datum = face_center 
+                    normal = (/0.0_WP,0.0_WP,0.0_WP/)
+                    found_interface = .false.
+                    count = 0.0_WP
+                    liquid_in_cell = 0.0_WP 
+                    cell_volume = 0.0_WP 
+                    vf_cell = 0.0_WP
+                    cell_volume_total = 0.0_WP
+                    ! ========================== First Pressure Cell
+                    index = (/i,j,k/)
+                    vf_sample = pVF(index(1),index(2),index(3),1)
 
-                            ! If adjacent cell in the face normal direction is nonempty, do it there too
-                            adjacentVF = pVF(i+shift_index_normal(1),j+shift_index_normal(2),k+shift_index_normal(3),1)
-                            force2 = (/0.0_WP,0.0_WP,0.0_WP/)
-                            if(adjacentVF .gt. 1e-9 .and. adjacentVF .lt. 1.0_WP - 1e-9) then 
-                                adjacent_interface_component = pPIC(i+shift_index_normal(1),j+shift_index_normal(2),k+shift_index_normal(3),1)
-                                call new(adjacent_interface_component_variant,adjacent_interface_component)
-                                call solveFaceParaboloid(solver,this%fsvf%sigma,P0,P1,P2,P3,adjacent_interface_component_variant,this%PressureOption,this%MarangoniOption,force2)
-                                ! Make sure that force is in the same direction as face normal
-                                if(sum(force2*face_normal) .lt. -1e-12) then
-                                    force2 = -force2
+                    ! Construct half cell
+                    ! Shift to half-cell center
+                    shift = 0.0_WP
+                    shift(j_in) = -0.25_WP*dvec(j_in)
+
+                    ! Cell Size
+                    half_size = dvec
+                    half_size(j_in) = 0.5_WP*dvec(j_in)
+
+                    ! Construct
+                    call construct_2pt(cell, &
+                        face_center + shift - 0.5_WP*half_size, &
+                        face_center + shift + 0.5_WP*half_size)
+
+                    lo = face_center + shift - 0.5_WP*half_size
+                    hi = face_center + shift + 0.5_WP*half_size
+
+                    ! Calculate total half-cell volume
+                    cell_volume = calculateVolume(cell)
+                    cell_volume_total = cell_volume_total + cell_volume
+
+                    ! VF work
+                    if (vf_sample .ge. 1.0_WP - 1e-12_WP) then
+                        ! Full liquid cell
+                        liquid_in_cell = liquid_in_cell + cell_volume
+                    else if (vf_sample .gt. 1e-12_WP) then
+                        ! Mixed cell
+                        normal = normal + pPLIC(index(1),index(2),index(3),1:3)
+                        call cut_rectcub_pic(lo,hi,pPIC(index(1),index(2),index(3),1),liquid_volume)
+                        liquid_in_cell = liquid_in_cell + liquid_volume
+                        found_interface = .true.
+                    endif
+                    ! ========================== Second Pressure Cell
+                    index = (/i,j,k/)
+                    index = index + shift_index_normal
+                    vf_sample = pVF(index(1),index(2),index(3),1)
+
+                    ! Construct half cell
+                    ! Shift to half-cell center
+                    shift = 0.0_WP
+                    shift(j_in) = 0.25_WP*dvec(j_in)
+
+                    ! Cell Size
+                    half_size = dvec
+                    half_size(j_in) = 0.5_WP*dvec(j_in)
+
+                    ! Construct
+                    call construct_2pt(cell, &
+                        face_center + shift - 0.5_WP*half_size, &
+                        face_center + shift + 0.5_WP*half_size)
+
+                    lo = face_center + shift - 0.5_WP*half_size
+                    hi = face_center + shift + 0.5_WP*half_size
+
+                    ! Calculate total half-cell volume
+                    cell_volume = calculateVolume(cell)
+                    cell_volume_total = cell_volume_total + cell_volume
+
+                    ! VF work
+                    if (vf_sample .ge. 1.0_WP - 1e-12_WP) then
+                        ! Full liquid cell
+                        liquid_in_cell = liquid_in_cell + cell_volume
+                    else if (vf_sample .gt. 1e-12_WP) then
+                        ! Mixed cell
+                        normal = normal + pPLIC(index(1),index(2),index(3),1:3)
+                        call cut_rectcub_pic(lo,hi,pPIC(index(1),index(2),index(3),1),liquid_volume)
+                        liquid_in_cell = liquid_in_cell + liquid_volume
+                        found_interface = .true.
+                    endif
+
+                    ! Compute VF
+                    if (cell_volume_total .gt. 0.0_WP) then
+                        vf_cell = liquid_in_cell / cell_volume_total
+                    else
+                        vf_cell = 0.0_WP
+                    endif
+                    vf_cell = min(vf_cell,1.0_WP)
+                    vf_cell = max(vf_cell,0.0_WP)
+
+                    if(found_interface) then 
+                        normal_mag = sqrt(sum(normal**2))
+                        if(normal_mag .gt. 1e-12) then 
+                            normal = normal/normal_mag 
+                        endif
+                    else
+                        normal = (/0.0_WP,0.0_WP,0.0_WP/)
+                    endif
+                    if(this%NormalOption .eq. 2) then 
+                        ! Use Height Function Normal
+                        ! Update Upper and lower for the proper stencils 
+                        lower = (/-3,-3,-3/)
+                        upper = (/3,3,3/)
+                        size_stencil = (/7,7,7/)
+                        ! In the Normal direction, take one off the bottom 
+                        size_stencil(j_in) = size_stencil(j_in)-1
+                        ! Get VF
+                        do kk=lower(3),upper(3)
+                        do jj=lower(2),upper(2)
+                        do ii=lower(1),upper(1)
+                            VF_Stencil(ii,jj,kk) = pVF(i+ii,j+jj,k+kk,1)
+                        enddo
+                        enddo
+                        enddo
+                        ! Remake Paraboloid
+                        Nx = size_stencil(1)
+                        Ny = size_stencil(2)
+                        Nz = size_stencil(3)
+                    endif
+
+                    ! Build Jibben Interface
+                    force = (/0.0_WP,0.0_WP,0.0_WP/)
+                    if (found_interface .and. vf_cell .gt. 1e-12 .and. vf_cell .lt. 1.0_WP - 1e-12) then 
+                        ! HF Normal
+                        SELECT CASE(this%ParaboloidOption)
+                        CASE(1)
+                            if(this%NormalOption.eq. 2) then 
+                                call HF3D_LVIRA_Normal(VF_Stencil,size_stencil(1),size_stencil(2),size_stencil(3),normal)
+                            endif
+                            ! Localize Jibben Neighborhood
+                            call setDelta(jibben_neighborhood,2.5_WP*(dx+dy+dz)/3.0_WP)
+                            call localize(jibben_neighborhood,datum,normal)
+
+                            call reconstructJibben3D(jibben_neighborhood,interface_component_variant)
+                            ! Make cell
+                            call construct_2pt(cell, &
+                                face_center - 0.5_WP*dvec, &
+                                face_center + 0.5_WP*dvec)
+                            SELECT CASE(this%MatchingOption)
+                                CASE(2)
+                                    ! print *,"MATCHING"
+                                    call matchVolumeFraction(cell,vf_cell,interface_component_variant) 
+                                CASE DEFAULT
+                                    ! print *,"NOT MATCHING"
+                            END SELECT
+                        CASE(2)
+                            ! Height Function Paraboloid
+                            lower = (/-3,-3,-3/)
+                            upper = (/3,3,3/)
+                            size_stencil = (/7,7,7/)
+                            ! In the Normal direction, take one off the bottom 
+                            size_stencil(j_in) = size_stencil(j_in)-1
+                            ! Get VF
+                            do kk=lower(3),upper(3)
+                            do jj=lower(2),upper(2)
+                            do ii=lower(1),upper(1)
+                                VF_Stencil(ii,jj,kk) = pVF(i+ii,j+jj,k+kk,1)
+                            enddo
+                            enddo
+                            enddo
+                            ! Remake Paraboloid
+                            Nx = size_stencil(1)
+                            Ny = size_stencil(2)
+                            Nz = size_stencil(3)
+                            stencil_center = datum 
+                            status = -100
+                            call reconstructHF3D_Variant(VF_Stencil,stencil_center,dx,Nx,Ny,Nz,interface_component_variant,status)
+                            pStatus(i,j,k,1) = status
+
+                            if (status.ne.2 .and. status.ne.3) then
+                                if(this%NormalOption.eq. 2) then 
+                                    call HF3D_LVIRA_Normal(VF_Stencil,size_stencil(1),size_stencil(2),size_stencil(3),normal)
                                 endif
-                                ! Now average two forces for the face
-                                count = count + 1.0_WP
+                                ! Localize Jibben Neighborhood
+                                call setDelta(jibben_neighborhood,2.5_WP*(dx+dy+dz)/3.0_WP)
+                                call localize(jibben_neighborhood,datum,normal)
+
+                                call reconstructJibben3D(jibben_neighborhood,interface_component_variant)
+                                ! Make cell
+                                call construct_2pt(cell, &
+                                    face_center - 0.5_WP*dvec, &
+                                    face_center + 0.5_WP*dvec)
+                                SELECT CASE(this%MatchingOption)
+                                    CASE(2)
+                                        ! print *,"MATCHING"
+                                        call matchVolumeFraction(cell,vf_cell,interface_component_variant) 
+                                    CASE DEFAULT
+                                        ! print *,"NOT MATCHING"
+                                END SELECT
                             endif
-                            if(count .gt. 1e-12) then 
-                                force = (force+force2)/count
-                            else 
-                                force = (/0.0_WP,0.0_WP,0.0_WP/)
-                            endif
-                            
-                        CASE DEFAULT
-                            call solveFace(solver,this%fsvf%sigma,P0,P1,P2,P3,this%PU_spread*dx,this%PressureOption,this%MarangoniOption,force)
-                    END SELECT
-                        
+                        END SELECT
+                        ! call new(interface_component_variant,interface_component)
+                        call emptyNeighborhood(jibben_neighborhood)
+                        call solveFaceParaboloid(solver,this%fsvf%sigma,P0,P1,P2,P3, interface_component_variant,this%PressureOption,this%MarangoniOption,force)
+                    endif
+                    
                     ! if(sqrt(sum(force**2)).gt. 1) then 
                     !     print *, "FORCE = ", force 
                     ! endif
@@ -2018,6 +2366,7 @@ contains
         call this%ST_x_stresses%sync_lvl(lvl)
         call this%ST_y_stresses%sync_lvl(lvl)
         call this%ST_z_stresses%sync_lvl(lvl)
+        call this%interface_status%sync_lvl(lvl)
         ! print *, "OUT MFI LOOP"
     end subroutine update_surface_tension_stresses_pressure_paraboloid
 
@@ -2132,6 +2481,74 @@ contains
         call this%fsvf%amr%mfiter_destroy(mfi)  
         ! print *, "END update_surface_tension_forces"       
     end subroutine update_surface_tension_forces_pressure_paraboloid
+
+    !> Apply pre-built cell-centered fluxes to Q
+   !> and reconstruct face velocities from the updated Q
+   subroutine apply_surface_tension_paraboloid(this,scale,Fx,Fy,Fz)
+    use amrex_amr_module, only: amrex_multifab
+    implicit none
+
+    class(amrist), intent(inout) :: this
+    real(WP), intent(in) :: scale
+    type(amrex_multifab), intent(in) :: Fx(0:),Fy(0:),Fz(0:)
+
+    type(amrex_box) :: bx
+    type(amrex_mfiter) :: mfi
+    integer :: lvl,i,j,k
+
+    real(WP), dimension(:,:,:,:), contiguous, pointer :: pQ,pFx,pFy,pFz
+
+    ! do lvl=0,this%fsvf%amr%clvl()
+    !     ! Cell-centered velocity
+    !     call this%fsvf%Q%mf(lvl)%saxpy(scale,Fx(lvl),1,1,1,0)
+    !     call this%fsvf%Q%mf(lvl)%saxpy(scale,Fy(lvl),1,2,1,0)
+    !     call this%fsvf%Q%mf(lvl)%saxpy(scale,Fz(lvl),1,3,1,0)
+    ! end do
+
+    ! Traverse levels
+    do lvl=0,this%fsvf%amr%clvl()
+
+        ! Loop over tiles
+        call this%fsvf%amr%mfiter_build(lvl,mfi)
+        do while (mfi%next())
+
+            ! Get pointers to data
+            pQ =>this%fsvf%Q%mf(lvl)%dataptr(mfi)
+            pFx=>Fx(lvl)%dataptr(mfi)
+            pFy=>Fy(lvl)%dataptr(mfi)
+            pFz=>Fz(lvl)%dataptr(mfi)
+
+            ! Get cell-centered tile box
+            bx=mfi%tilebox()
+
+            ! Update cell-centered velocity
+            do k=bx%lo(3),bx%hi(3)
+                do j=bx%lo(2),bx%hi(2)
+                    do i=bx%lo(1),bx%hi(1)
+
+                    pQ(i,j,k,1)=pQ(i,j,k,1)+scale*pFx(i,j,k,1)
+                    pQ(i,j,k,2)=pQ(i,j,k,2)+scale*pFy(i,j,k,1)
+                    pQ(i,j,k,3)=pQ(i,j,k,3)+scale*pFz(i,j,k,1)
+
+                    end do
+                end do
+            end do
+
+        end do
+        call this%fsvf%amr%mfiter_destroy(mfi)
+
+    end do
+
+    ! Synchronize Q ghost cells
+    do lvl=0,this%fsvf%amr%clvl()
+        call this%fsvf%Q%mf(lvl)%fill_boundary( &
+            this%fsvf%amr%geom(lvl))
+    end do
+    
+    ! Reconstruct face-centered velocities from Q
+    call this%fsvf%get_face_velocity()
+    ! Update Boundaries
+   end subroutine apply_surface_tension_paraboloid
     ! ============================================================================
     ! ELLIPSOID METHODS
     ! ============================================================================
