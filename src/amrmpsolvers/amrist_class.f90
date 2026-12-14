@@ -89,7 +89,9 @@ module amrist_class
         ! Ellipsoid Exact Values
         procedure, private :: update_surface_tension_stresses_ellipsoid
         procedure, private :: update_surface_tension_forces_ellipsoid
-
+        ! Shift Formulation
+        procedure, private :: update_surface_tension_stresses_shift
+        procedure, private :: update_surface_tension_forces_shift
         ! Smoothing Functions
         procedure, private :: apply_laplacian_smoothing
         ! Helpers 
