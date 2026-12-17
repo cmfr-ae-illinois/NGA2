@@ -406,10 +406,12 @@ contains
          call param_read('Ensight output period',vtk_evt%tper)
          ! Add variables to output
          call vtk_out%add_vector('velocity',Ui,Vi,Wi)
-         call vtk_out%add_scalar('divergence',fs%div)
-         call vtk_out%add_scalar('pressure',fs%P)
+         ! call vtk_out%add_scalar('divergence',fs%div)
+         ! call vtk_out%add_scalar('pressure',fs%P)
          call vtk_out%add_scalar('VOF',vf%VF)
-         call vtk_out%add_scalar('curvature',vf%curv)
+         call vtk_out%add_vector('Lbary',vf%Lbary(1,:,:,:),vf%Lbary(2,:,:,:),vf%Lbary(3,:,:,:))
+         call vtk_out%add_vector('Gbary',vf%Gbary(1,:,:,:),vf%Gbary(2,:,:,:),vf%Gbary(3,:,:,:))
+         ! call vtk_out%add_scalar('curvature',vf%curv)
          call vtk_out%add_scalar('id',strack%id)
          call vtk_out%add_surface('vofplic',smesh)
          ! Output to VTK
