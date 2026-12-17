@@ -3,6 +3,7 @@ module simulation
    use precision,         only: WP
    use geometry,          only: cfg,nx,Lx
    use hypre_str_class,   only: hypre_str,pcg_pfmg
+   use ddadi_class,       only: ddadi
    use tpns_class,        only: tpns
    use vfs_class,         only: vfs
    use timetracker_class, only: timetracker
@@ -17,6 +18,7 @@ module simulation
    
    !> Single-phase incompressible flow solver, pressure and implicit solvers, and a time tracker
    type(hypre_str),   public :: ps
+   type(ddadi),       public :: vs           !< DDADI solver for velocity
    type(tpns),        public :: fs
    type(timetracker), public :: time
    type(vfs),         public :: vf
@@ -273,8 +275,12 @@ contains
          ps=hypre_str(cfg=cfg,name='Pressure',method=pcg_pfmg,nst=7)
          call param_read('Pressure iteration',ps%maxit)
          call param_read('Pressure tolerance',ps%rcvg)
+         ! Configure implicit velocity solver
+         vs=ddadi(cfg=cfg,name='Velocity',nst=7)
+         call param_read('Implicit iteration',vs%maxit)
+         call param_read('Implicit tolerance',vs%rcvg)
          ! Setup the solver
-         call fs%setup(pressure_solver=ps)
+         call fs%setup(pressure_solver=ps,implicit_solver=vs)
          ! Calculate cell-centered velocities and divergence
          call fs%interp_vel(Ui,Vi,Wi)
          call fs%get_div()
@@ -572,10 +578,13 @@ contains
                end block linear_forcing
             end if
             
+            ! Form implicit residuals
+            call fs%solve_implicit(time%dt,resU,resV,resW)
+            
             ! Apply these residuals
-            fs%U=2.0_WP*fs%U-fs%Uold+resU!/fs%rho_U
-            fs%V=2.0_WP*fs%V-fs%Vold+resV!/fs%rho_V
-            fs%W=2.0_WP*fs%W-fs%Wold+resW!/fs%rho_W
+            fs%U=2.0_WP*fs%U-fs%Uold+resU
+            fs%V=2.0_WP*fs%V-fs%Vold+resV
+            fs%W=2.0_WP*fs%W-fs%Wold+resW
             
             ! Apply other boundary conditions on the resulting fields
             call fs%apply_bcond(time%t,time%dt)
